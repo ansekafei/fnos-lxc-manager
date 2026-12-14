@@ -210,6 +210,73 @@ def subvol_is(path):
     return rc == 0
 
 
+def _btrfs_fs_root(path):
+    """返回 path 所在 btrfs 文件系统的挂载根（btrfs subvolume list 的相对路径以它为基准）"""
+    best = ""
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(" - ")
+                if len(parts) != 2:
+                    continue
+                fstype = parts[1].split(" ")[0] if parts[1].split(" ") else ""
+                if fstype != "btrfs":
+                    continue
+                mp = parts[0].split(" ")[4].replace("\\040", " ")
+                if path == mp or path.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > len(best):
+                        best = mp
+    except Exception:
+        best = ""
+    if best:
+        return best
+    return "/" + _volume_name(path)
+
+
+def _subvol_nested(path):
+    """列出 path 内部所有的嵌套子卷（绝对路径，深的在前；不含 path 自身）"""
+    fs_root = _btrfs_fs_root(path)
+    rc, out, _ = btrfs_run(["subvolume", "list", fs_root], timeout=120)
+    if rc != 0:
+        return []
+    prefix = os.path.abspath(path).rstrip("/") + "/"
+    nested = []
+    for line in out.splitlines():
+        if " path " not in line:
+            continue
+        rel = line.split(" path ", 1)[1]
+        ap = os.path.join(fs_root, rel)
+        if ap.startswith(prefix):
+            nested.append(ap)
+    # 深的先删，避免父卷先删时子卷仍在
+    nested.sort(key=lambda x: x.count("/"), reverse=True)
+    return nested
+
+
+def subvol_delete_recursive(path, timeout=900):
+    """删除 btrfs 子卷，先清掉它内部的嵌套子卷。
+
+    btrfs 不允许删除仍含嵌套子卷的子卷（会报 "Directory not empty"）。
+    容器里跑过 Docker（默认 btrfs 存储驱动 / Podman 等）时，rootfs 里会
+    长出 .../var/lib/docker/btrfs/subvolumes/<hash> 这类嵌套子卷，此时
+    回滚快照、删除容器都会失败。这里由深到浅清一遍，再删目标子卷。
+    """
+    if not subvol_is(path):
+        return True
+    nested = _subvol_nested(path)
+    if nested:
+        logger.info("子卷 %s 内有 %d 个嵌套子卷，先清理", path, len(nested))
+    for child in nested:
+        rc, _, err = btrfs_run(["subvolume", "delete", child], timeout=timeout)
+        if rc != 0:
+            logger.warning("删除嵌套子卷失败 %s: %s", child, err.strip()[:300])
+    rc, _, err = btrfs_run(["subvolume", "delete", path], timeout=timeout)
+    if rc != 0:
+        logger.error("删除子卷失败 %s: %s", path, err.strip()[:300])
+        return False
+    return True
+
+
 def _validate_zfs_pool_name(pool):
     """校验卷名是否合法（保留旧接口名）"""
     return isinstance(pool, str) and bool(re.fullmatch(r'[a-zA-Z][a-zA-Z0-9._-]*', pool))
@@ -458,10 +525,11 @@ def zfs_rollback(dataset, snap_name, pool=None):
         logger.error("当前存储不是 btrfs，无法回滚")
         return False
     # 先删除当前 rootfs（子卷或目录），再从快照生成可写子卷
+    # 用递归删除：rootfs 里可能有嵌套子卷（如容器内 Docker 的 btrfs 存储驱动），
+    # 直接 btrfs subvolume delete 会报 "Directory not empty"
     if subvol_is(rootfs):
-        rc, _, err = btrfs_run(["subvolume", "delete", rootfs], timeout=900)
-        if rc != 0:
-            logger.error("回滚前删除 rootfs 子卷失败 %s: %s", rootfs, err.strip()[:300])
+        if not subvol_delete_recursive(rootfs):
+            logger.error("回滚前删除 rootfs 子卷失败: %s", rootfs)
             return False
     elif os.path.isdir(rootfs):
         shutil.rmtree(rootfs, ignore_errors=True)
@@ -527,9 +595,9 @@ def zfs_destroy_dataset(dataset, pool=None, recursive=False):
                 btrfs_run(["subvolume", "delete", sp], timeout=300)
     rootfs = ds_rootfs(dataset)
     if subvol_is(rootfs):
-        rc, _, err = btrfs_run(["subvolume", "delete", rootfs], timeout=900)
-        if rc != 0:
-            logger.warning("rootfs 子卷删除失败 %s: %s", rootfs, err.strip()[:300])
+        if not subvol_delete_recursive(rootfs):
+            logger.error("rootfs 子卷删除失败，保留容器目录 %s", cdir)
+            return False
     shutil.rmtree(cdir, ignore_errors=True)
     return True
 
@@ -4100,10 +4168,7 @@ def _delete_path_with_subvols(path):
             subvols += [os.path.join(d, e) for e in os.listdir(d)]
     subvols.append(os.path.join(path, "rootfs"))
     for sp in subvols:
-        if subvol_is(sp):
-            rc, _, err = btrfs_run(["subvolume", "delete", sp], timeout=900)
-            if rc != 0:
-                logger.warning("子卷删除失败 %s: %s", sp, err.strip()[:300])
+        subvol_delete_recursive(sp)
     shutil.rmtree(path, ignore_errors=True)
     return not os.path.lexists(path)
 
