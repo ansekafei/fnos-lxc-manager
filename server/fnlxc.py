@@ -1481,9 +1481,67 @@ def list_containers():
 _prev_cpu = {}
 _prev_cpu_lock = threading.Lock()
 
+
+def _payload_cgroup_match(name, part):
+    """part 是否为容器 name 的 payload cgroup 名（lxc.payload.<name> 或 <name>-N）"""
+    if not part.startswith("lxc.payload."):
+        return False
+    rest = part[len("lxc.payload."):]
+    if rest == name:
+        return True
+    if rest.startswith(name + "-"):
+        suffix = rest[len(name) + 1:]
+        return suffix.isdigit()
+    return False
+
+
+def resolve_container_cgroup(name, pid=None):
+    """返回容器真正在用的 cgroup 目录。
+
+    LXC 启动时若 lxc.payload.<name> 已被占用（通常是上次运行残留、进程已空的旧
+    cgroup），会自动加 -N 后缀，实际目录变成 lxc.payload.<name>-2 之类。只按固定
+    名字找会落到那个空壳上，内存/CPU/IO 读数全是 0。
+    优先用容器 init 进程的 /proc/<pid>/cgroup 定位；没有 pid 时在 /sys/fs/cgroup
+    下找候选，优先还有进程的，其次后缀最大的（最新的一次启动）。
+    """
+    base = "/sys/fs/cgroup"
+    if pid:
+        try:
+            with open(f"/proc/{pid}/cgroup") as f:
+                for line in f:
+                    if not line.startswith("0::"):
+                        continue
+                    parts = line[3:].strip().strip("/").split("/")
+                    for i, part in enumerate(parts):
+                        if _payload_cgroup_match(name, part):
+                            return os.path.join(base, *parts[:i + 1])
+                        if part == "lxc" and i + 1 < len(parts) and _payload_cgroup_match(name, parts[i + 1]):
+                            return os.path.join(base, *parts[:i + 2])
+        except OSError:
+            pass
+    cands = []
+    try:
+        for entry in os.listdir(base):
+            if _payload_cgroup_match(name, entry):
+                cands.append(entry)
+    except OSError:
+        pass
+    if cands:
+        def _rank(entry):
+            try:
+                with open(os.path.join(base, entry, "cgroup.procs")) as f:
+                    procs = len(f.read().split())
+            except OSError:
+                procs = 0
+            m = re.search(r"-(\d+)$", entry)
+            return (1 if procs else 0, int(m.group(1)) if m else 0)
+        return os.path.join(base, sorted(cands, key=_rank)[-1])
+    return os.path.join(base, f"lxc.payload.{name}")
+
+
 def read_cgroup_cpu_percent(name):
     """从 cgroup v2 计算 CPU 使用率百分比（两次采样差值 / 时间差 / 核心数）"""
-    path = f"/sys/fs/cgroup/lxc.payload.{name}/cpu.stat"
+    path = os.path.join(resolve_container_cgroup(name), "cpu.stat")
     usage = 0
     try:
         with open(path) as f:
@@ -1513,8 +1571,9 @@ def read_cgroup_cpu_percent(name):
 
 def read_cgroup_memory(name):
     """从 cgroup v2 直读内存使用和限制（字节数）"""
-    used_path = f"/sys/fs/cgroup/lxc.payload.{name}/memory.current"
-    limit_path = f"/sys/fs/cgroup/lxc.payload.{name}/memory.max"
+    cg = resolve_container_cgroup(name)
+    used_path = os.path.join(cg, "memory.current")
+    limit_path = os.path.join(cg, "memory.max")
     used, limit = 0, 0
     try:
         with open(used_path) as f:
@@ -1899,22 +1958,7 @@ def read_io_counters(cgroup):
 
 
 def metrics_cgroup(name, pid):
-    base = "/sys/fs/cgroup"
-    try:
-        with open(f"/proc/{pid}/cgroup") as f:
-            for line in f:
-                if not line.startswith("0::"):
-                    continue
-                parts = line[3:].strip().strip("/").split("/")
-                for i, part in enumerate(parts):
-                    if part == f"lxc.payload.{name}" or (
-                        part in ("lxc", "lxc.payload") and parts[i + 1:i + 2] == [name]
-                    ):
-                        end = i + (1 if part == f"lxc.payload.{name}" else 2)
-                        return os.path.join(base, *parts[:end])
-    except OSError:
-        pass
-    return os.path.join(base, f"lxc.payload.{name}")
+    return resolve_container_cgroup(name, pid)
 
 
 def collect_container_metrics(name):
@@ -3979,7 +4023,7 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 
 
 def container_cgroup_dir(name):
-    return os.path.join(CGROUP_ROOT, f"lxc.payload.{name}")
+    return resolve_container_cgroup(name)
 
 
 def container_cgroup_pids(name):
